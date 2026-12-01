@@ -4,7 +4,10 @@ Todo determinista: textos del Sheet de planificacion, esqueletos de emails_manag
 imagenes de los videos de Drive; sin LLM."""
 
 import io
+import os
 import re
+import subprocess
+import tempfile
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -184,21 +187,61 @@ def _recortar_cancha(datos):
     return salida.getvalue()
 
 
+def _proporcion_pasto(datos):
+    """Fraccion del cuadro que es cancha (verde)."""
+    im = Image.open(io.BytesIO(datos)).convert("RGB").resize((96, 54))
+    px = im.load()
+    return sum(1 for y in range(54) for x in range(96) if _es_pasto(px[x, y])) / (96 * 54)
+
+
+def _cuadro_con_cancha(file_id, creds):
+    """Primer cuadro del video en el que ya aparece la cancha. Los videos nuevos de FootballGPT (CM2 en
+    adelante) arrancan con una placa de titulo negra de 2-3 segundos, que es lo que Drive usa de miniatura."""
+    try:
+        import imageio_ffmpeg
+
+        r = AuthorizedSession(creds).get(f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media", timeout=120)
+        if r.status_code != 200:
+            return None
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = os.path.join(carpeta, "video.mp4")
+            with open(ruta, "wb") as fh:
+                fh.write(r.content)
+            for segundo in (3, 4, 2, 5, 6, 1):  # la cancha aparece hacia el segundo 3
+                cuadro = subprocess.run(
+                    [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-ss", str(segundo), "-i", ruta,
+                     "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                    capture_output=True, timeout=60,
+                ).stdout
+                if cuadro and _proporcion_pasto(cuadro) >= 0.2:
+                    return cuadro
+    except Exception:
+        return None
+    return None
+
+
 def _datos_video(file_id, creds):
-    """(titulo, bytes de la imagen inicial recortada) de un video de Drive; (None, None) si falla."""
+    """(titulo, bytes de la imagen inicial recortada) de un video de Drive; (None, None) si falla.
+    Usa la miniatura de Drive; si no muestra la cancha (placa de titulo), saca el cuadro del propio video."""
     try:
         drive = em._get_drive_service(creds=creds)
         meta = drive.files().get(fileId=file_id, fields="name,thumbnailLink").execute()
         titulo = unicodedata.normalize("NFKC", meta.get("name", ""))
         titulo = titulo.split(" — ", 1)[1] if " — " in titulo else titulo
         titulo = re.sub(r"\.(mp4|m4v|mov)$", "", titulo, flags=re.I).strip()
-        link = meta.get("thumbnailLink")
-        if not link:
-            return titulo, None
-        r = AuthorizedSession(creds).get(re.sub(r"=s\d+$", "=s1200", link), timeout=30)
-        return titulo, (_recortar_cancha(r.content) if r.status_code == 200 else None)
     except Exception:
         return None, None
+    try:
+        cuadro = None
+        link = meta.get("thumbnailLink")
+        if link:
+            r = AuthorizedSession(creds).get(re.sub(r"=s\d+$", "=s1200", link), timeout=30)
+            if r.status_code == 200 and _proporcion_pasto(r.content) >= 0.2:
+                cuadro = r.content
+        cuadro = cuadro or _cuadro_con_cancha(file_id, creds)
+        return titulo, (_recortar_cancha(cuadro) if cuadro else None)
+    except Exception:
+        return titulo, None
 
 
 # ----------------------------------------------------------------------------- dibujo
@@ -400,7 +443,8 @@ def _dibujar_bloque(c, x, y_top, w, h, pagina, clave_esq, t0, ejercicios):
             c.setDash()
             c.setFillColor(GRIS_TEXTO)
             c.setFont("Helvetica", 8)
-            c.drawCentredString(cx + col_w / 2, top_img - usado / 2, "Video pendiente en Drive")
+            aviso = "Imagen no disponible" if datos.get("titulo") else "Video pendiente en Drive"
+            c.drawCentredString(cx + col_w / 2, top_img - usado / 2, aviso)
         yy = top_img - usado - 2 * mm
         limite = y_pie + dif_h + (2 * mm if notas else 0)  # el texto no pisa las notas Dif
         if datos.get("titulo"):
@@ -461,8 +505,9 @@ def generar_planilla_pdf(
         cm_c = str(em.cm_de_contenido(p["base"], cm))  # Escoleta/Prebenjamin: ciclo matriz unico
         for n in ("1", "2", "3"):
             crudo = plan.get((p["base"], cm_c, str(ciclo), str(semana), str(p["dia"]), f"T{n}")) or ""
-            if not video.get((i, n), (None, None))[1] and not em.no_se_realiza(crudo):
-                falta.append(f"T{n}: video")
+            titulo_v, img_v = video.get((i, n), (None, None))
+            if not img_v and not em.no_se_realiza(crudo):
+                falta.append(f"T{n}: video" if not titulo_v else f"T{n}: imagen del diagrama")
             if not em._es_real(crudo):
                 falta.append(f"T{n}: ejercicio")
         if falta:
